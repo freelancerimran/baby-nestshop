@@ -1,0 +1,426 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["multiSchema"]
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+  schemas   = ["public"]
+}
+
+enum Role {
+  ADMIN
+  MODERATOR
+  STAFF
+
+  @@schema("public")
+}
+
+enum ProductStatus {
+  ACTIVE
+  DRAFT
+  ARCHIVED
+
+  @@schema("public")
+}
+
+enum OrderSource {
+  STOREFRONT
+  ADMIN
+
+  @@schema("public")
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  RETURNED
+
+  @@schema("public")
+}
+
+enum PaymentMethod {
+  COD
+  BKASH
+  NAGAD
+  SSLCOMMERZ
+  EPAY
+
+  @@schema("public")
+}
+
+enum PaymentStatus {
+  UNPAID
+  PENDING_VERIFICATION
+  PAID
+  FAILED
+  REFUNDED
+
+  @@schema("public")
+}
+
+enum CourierProvider {
+  NONE
+  STEADFAST
+  PATHAO
+  REDX
+  MOCK
+
+  @@schema("public")
+}
+
+enum CouponType {
+  PERCENT
+  FIXED
+  FREE_SHIPPING
+  SHIPPING_FIXED
+
+  @@schema("public")
+}
+
+enum CouponScope {
+  ALL
+  PRODUCTS
+  CATEGORIES
+  BRANDS
+
+  @@schema("public")
+}
+
+enum ShipmentStatus {
+  DRAFT
+  ORDERED
+  RECEIVED
+  CANCELLED
+
+  @@schema("public")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(STAFF)
+  permissions  String[] @default([])
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  orders      Order[]
+  orderEvents OrderEvent[]
+  adjustments StockAdjustment[]
+
+  @@schema("public")
+}
+
+// Sub-brand / child brand inside the BabyNest storefront (e.g. "Nestlya Digital")
+model Brand {
+  id          String    @id @default(cuid())
+  name        String
+  slug        String    @unique
+  description String    @default("")
+  logoUrl     String    @default("")
+  bannerUrl   String    @default("")
+  active      Boolean   @default(true)
+  sortOrder   Int       @default(0)
+  createdAt   DateTime  @default(now())
+  products    Product[]
+
+  @@schema("public")
+}
+
+model Category {
+  id        String    @id @default(cuid())
+  name      String
+  slug      String    @unique
+  imageUrl  String    @default("")
+  active    Boolean   @default(true)
+  sortOrder Int       @default(0)
+  createdAt DateTime  @default(now())
+  products  Product[]
+
+  @@schema("public")
+}
+
+model Product {
+  id          String        @id @default(cuid())
+  name        String
+  slug        String        @unique
+  description String        @default("")
+  images      String[]      @default([])
+  status      ProductStatus @default(ACTIVE)
+  featured    Boolean       @default(false)
+  categoryId  String?
+  brandId     String?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  category Category?   @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  brand    Brand?      @relation(fields: [brandId], references: [id], onDelete: SetNull)
+  variants Variant[]
+  items    OrderItem[]
+
+  @@index([status])
+  @@index([categoryId])
+  @@index([brandId])
+  @@schema("public")
+}
+
+// Every product has at least one variant ("Default"). Price and stock live on the variant.
+model Variant {
+  id           String   @id @default(cuid())
+  productId    String
+  name         String   @default("Default")
+  sku          String?  @unique
+  price        Int
+  comparePrice Int?
+  costPrice    Int      @default(0)
+  stock        Int      @default(0)
+  lowStockAt   Int      @default(5)
+  images       String[] @default([])
+  active       Boolean  @default(true)
+  sortOrder    Int      @default(0)
+
+  product       Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
+  adjustments   StockAdjustment[]
+  orderItems    OrderItem[]
+  shipmentItems ShipmentItem[]
+
+  @@index([productId])
+  @@schema("public")
+}
+
+model StockAdjustment {
+  id        String   @id @default(cuid())
+  variantId String
+  delta     Int
+  before    Int
+  after     Int
+  reason    String
+  note      String   @default("")
+  refType   String   @default("MANUAL") // MANUAL | ORDER | SHIPMENT | INITIAL
+  refId     String?
+  userId    String?
+  createdAt DateTime @default(now())
+
+  variant Variant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  user    User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([variantId, createdAt])
+  @@schema("public")
+}
+
+model Order {
+  id            String        @id @default(cuid())
+  number        String        @unique
+  publicToken   String        @default(cuid())
+  source        OrderSource   @default(STOREFRONT)
+  channel       String        @default("WEBSITE") // WEBSITE | MESSENGER | WHATSAPP | PHONE | OTHER
+  status        OrderStatus   @default(PENDING)
+  paymentMethod PaymentMethod @default(COD)
+  paymentStatus PaymentStatus @default(UNPAID)
+  trxId         String        @default("")
+  senderNumber  String        @default("")
+  gatewayRef    String        @default("")
+
+  customerName String
+  phone        String
+  email        String   @default("")
+  address      String
+  area         String   @default("")
+  district     String   @default("")
+  notes        String   @default("")
+
+  subtotal         Int
+  discount         Int    @default(0)
+  shippingFee      Int    @default(0)
+  total            Int
+  couponCode       String @default("")
+  shippingDiscount Int    @default(0)
+
+  courier       CourierProvider @default(NONE)
+  consignmentId String          @default("")
+  trackingCode  String          @default("")
+  courierStatus String          @default("")
+  stockDeducted Boolean         @default(true)
+
+  // tracking context (storefront orders only)
+  eventId    String    @default(cuid())
+  fbp        String    @default("")
+  fbc        String    @default("")
+  clientIp   String    @default("")
+  userAgent  String    @default("")
+  sourceUrl  String    @default("")
+  capiSentAt DateTime?
+
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  createdBy User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  items     OrderItem[]
+  events    OrderEvent[]
+
+  @@index([createdAt])
+  @@index([status])
+  @@index([phone])
+  @@index([couponCode])
+  @@schema("public")
+}
+
+model OrderItem {
+  id          String  @id @default(cuid())
+  orderId     String
+  productId   String?
+  variantId   String?
+  name        String
+  variantName String  @default("")
+  sku         String  @default("")
+  image       String  @default("")
+  qty         Int
+  unitPrice   Int
+  unitCost    Int     @default(0)
+
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  variant Variant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([productId])
+  @@schema("public")
+}
+
+model OrderEvent {
+  id        String   @id @default(cuid())
+  orderId   String
+  type      String
+  message   String
+  userId    String?
+  createdAt DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user  User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([orderId, createdAt])
+  @@schema("public")
+}
+
+model Shipment {
+  id           String         @id @default(cuid())
+  ref          String         @unique
+  supplier     String
+  source       String         @default("") // origin location e.g. "Guangzhou, China"
+  date         DateTime
+  status       ShipmentStatus @default(DRAFT)
+  shippingCost Int            @default(0)
+  otherCost    Int            @default(0)
+  notes        String         @default("")
+  receivedAt   DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  items        ShipmentItem[]
+
+  @@index([date])
+  @@schema("public")
+}
+
+model ShipmentItem {
+  id             String @id @default(cuid())
+  shipmentId     String
+  variantId      String
+  qty            Int
+  unitCost       Int
+  landedUnitCost Int    @default(0)
+
+  shipment Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  variant  Variant  @relation(fields: [variantId], references: [id], onDelete: Restrict)
+
+  @@index([shipmentId])
+  @@schema("public")
+}
+
+model HeroSlide {
+  id        String  @id @default(cuid())
+  title     String
+  subtitle  String  @default("")
+  ctaLabel  String  @default("")
+  ctaHref   String  @default("")
+  imageUrl  String  @default("")
+  bgColor   String  @default("#FCE4EB")
+  active    Boolean @default(true)
+  sortOrder Int     @default(0)
+
+  @@schema("public")
+}
+
+// slot: PROMO (3-column cards under hero) | APP (wide promo banner)
+model Banner {
+  id        String  @id @default(cuid())
+  slot      String  @default("PROMO")
+  title     String
+  subtitle  String  @default("")
+  ctaLabel  String  @default("")
+  href      String  @default("")
+  imageUrl  String  @default("")
+  bgColor   String  @default("#FCE4EB")
+  active    Boolean @default(true)
+  sortOrder Int     @default(0)
+
+  @@schema("public")
+}
+
+model Page {
+  id        String   @id @default(cuid())
+  slug      String   @unique
+  title     String
+  content   String   @default("")
+  published Boolean  @default(true)
+  updatedAt DateTime @updatedAt
+
+  @@schema("public")
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@schema("public")
+}
+
+model Counter {
+  name  String @id
+  value Int    @default(1000)
+
+  @@schema("public")
+}
+
+model Coupon {
+  id               String      @id @default(cuid())
+  code             String      @unique
+  title            String      @default("")
+  type             CouponType
+  value            Int         @default(0) // percent (1-100) or taka; ignored for FREE_SHIPPING
+  maxDiscount      Int         @default(0) // cap for PERCENT, 0 = no cap
+  minSubtotal      Int         @default(0) // minimum eligible subtotal, 0 = none
+  scope            CouponScope @default(ALL)
+  targetIds        String[]    @default([]) // product / category / brand ids depending on scope
+  startsAt         DateTime?
+  endsAt           DateTime?
+  usageLimit       Int         @default(0) // total uses, 0 = unlimited
+  perCustomerLimit Int         @default(0) // per phone number, 0 = unlimited
+  firstOrderOnly   Boolean     @default(false)
+  showOnStore      Boolean     @default(false) // show as an offer on eligible product pages
+  active           Boolean     @default(true)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  @@schema("public")
+}

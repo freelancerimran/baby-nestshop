@@ -1,0 +1,232 @@
+import 'server-only';
+import { db } from './db';
+import { adjustStockTx, type Tx } from './stock';
+import { getSetting } from './settings';
+import { normalizePhone } from './utils';
+import { evaluateCoupon, normCode } from './coupons';
+import type { CourierProvider, OrderSource, OrderStatus, PaymentMethod, PaymentStatus } from '@prisma/client';
+
+export type NewOrderInput = {
+  source: OrderSource;
+  channel: string;
+  status?: OrderStatus;
+  paymentMethod: PaymentMethod;
+  paymentStatus?: PaymentStatus;
+  trxId?: string;
+  senderNumber?: string;
+  customer: { name: string; phone: string; email?: string; address: string; area?: string; district?: string };
+  notes?: string;
+  items: { variantId: string; qty: number; unitPrice?: number }[];
+  discount?: number;
+  couponCode?: string;
+  shippingFee?: number; // storefront ignores this and computes from settings
+  courier?: CourierProvider;
+  createdById?: string | null;
+  allowPriceOverride?: boolean;
+  tracking?: { fbp?: string; fbc?: string; ip?: string; ua?: string; url?: string };
+};
+
+export async function computeShipping(subtotal: number, district?: string) {
+  const s = await getSetting('store');
+  if (s.freeShippingOver > 0 && subtotal >= s.freeShippingOver) return 0;
+  return (district || '').trim().toLowerCase() === 'dhaka' ? s.shippingInsideDhaka : s.shippingOutsideDhaka;
+}
+
+export async function createOrder(input: NewOrderInput) {
+  if (!input.items.length) throw new Error('Add at least one item.');
+  const merged = new Map<string, { qty: number; unitPrice?: number }>();
+  for (const it of input.items) {
+    const qty = Math.floor(it.qty);
+    if (!(qty >= 1)) throw new Error('Quantity must be at least 1.');
+    const prev = merged.get(it.variantId);
+    merged.set(it.variantId, { qty: (prev?.qty ?? 0) + qty, unitPrice: it.unitPrice });
+  }
+
+  return db.$transaction(async (tx) => {
+    const variants = await tx.variant.findMany({
+      where: { id: { in: [...merged.keys()] } },
+      include: { product: true },
+    });
+    if (variants.length !== merged.size) throw new Error('One or more products are no longer available.');
+
+    let subtotal = 0;
+    const lines = variants.map((v) => {
+      const m = merged.get(v.id)!;
+      if (!v.active || v.product.status !== 'ACTIVE') throw new Error(`${v.product.name} is not available.`);
+      const unit = input.allowPriceOverride && m.unitPrice !== undefined && m.unitPrice >= 0 ? Math.round(m.unitPrice) : v.price;
+      subtotal += unit * m.qty;
+      return { v, qty: m.qty, unit };
+    });
+
+    let discount = input.allowPriceOverride ? Math.max(0, Math.min(Math.round(input.discount ?? 0), subtotal)) : 0;
+    const baseShipping =
+      input.source === 'STOREFRONT'
+        ? await computeShipping(subtotal, input.customer.district)
+        : Math.max(0, Math.round(input.shippingFee ?? 0));
+    let shippingDiscount = 0;
+    let couponCode = '';
+    if (input.couponCode && normCode(input.couponCode)) {
+      const r = await evaluateCoupon(
+        input.couponCode,
+        lines.map(({ v, qty, unit }) => ({ productId: v.productId, categoryId: v.product.categoryId, brandId: v.product.brandId, unit, qty })),
+        { shipping: baseShipping, phone: normalizePhone(input.customer.phone) }, tx as never,
+      );
+      discount = Math.min(subtotal, discount + r.discount);
+      shippingDiscount = r.shippingDiscount;
+      couponCode = r.coupon.code;
+    }
+    const shippingFee = baseShipping - shippingDiscount;
+    const total = subtotal - discount + shippingFee;
+
+    const counter = await tx.counter.upsert({
+      where: { name: 'order' }, update: { value: { increment: 1 } }, create: { name: 'order', value: 1001 },
+    });
+    const number = `BN-${counter.value}`;
+
+    const method = input.paymentMethod;
+    const paymentStatus: PaymentStatus =
+      input.paymentStatus ?? (method === 'BKASH' || method === 'NAGAD' ? 'PENDING_VERIFICATION' : 'UNPAID');
+
+    const order = await tx.order.create({
+      data: {
+        number,
+        source: input.source,
+        channel: input.channel,
+        status: input.status ?? 'PENDING',
+        paymentMethod: method,
+        paymentStatus,
+        trxId: (input.trxId || '').trim(),
+        senderNumber: (input.senderNumber || '').trim(),
+        customerName: input.customer.name.trim(),
+        phone: normalizePhone(input.customer.phone),
+        email: (input.customer.email || '').trim().toLowerCase(),
+        address: input.customer.address.trim(),
+        area: (input.customer.area || '').trim(),
+        district: (input.customer.district || '').trim(),
+        notes: (input.notes || '').trim(),
+        subtotal, discount, shippingFee, total, couponCode, shippingDiscount,
+        courier: input.courier ?? 'NONE',
+        createdById: input.createdById ?? null,
+        fbp: input.tracking?.fbp ?? '',
+        fbc: input.tracking?.fbc ?? '',
+        clientIp: input.tracking?.ip ?? '',
+        userAgent: input.tracking?.ua ?? '',
+        sourceUrl: input.tracking?.url ?? '',
+        items: {
+          create: lines.map(({ v, qty, unit }) => ({
+            productId: v.productId, variantId: v.id, name: v.product.name,
+            variantName: v.name === 'Default' ? '' : v.name, sku: v.sku ?? '',
+            image: v.images[0] || v.product.images[0] || '', qty, unitPrice: unit, unitCost: v.costPrice,
+          })),
+        },
+        events: {
+          create: [{
+            type: 'CREATED',
+            message: (input.source === 'ADMIN' ? `Order created manually in admin (${input.channel})` : 'Order placed on the storefront') + (couponCode ? ` · coupon ${couponCode}` : ''),
+            userId: input.createdById ?? null,
+          }],
+        },
+      },
+      include: { items: true },
+    });
+
+    for (const { v, qty } of lines) {
+      const r = await tx.variant.updateMany({ where: { id: v.id, stock: { gte: qty } }, data: { stock: { decrement: qty } } });
+      if (r.count !== 1) throw new Error(`Not enough stock for ${v.product.name}${v.name !== 'Default' ? ' – ' + v.name : ''}.`);
+      const fresh = await tx.variant.findUnique({ where: { id: v.id }, select: { stock: true } });
+      await tx.stockAdjustment.create({
+        data: {
+          variantId: v.id, delta: -qty, before: (fresh?.stock ?? 0) + qty, after: fresh?.stock ?? 0,
+          reason: 'Order', note: number, refType: 'ORDER', refId: order.id, userId: input.createdById ?? null,
+        },
+      });
+    }
+    return order;
+  });
+}
+
+async function log(tx: Tx, orderId: string, type: string, message: string, userId?: string | null) {
+  await tx.orderEvent.create({ data: { orderId, type, message, userId: userId ?? null } });
+}
+
+export async function changeOrderStatus(id: string, status: OrderStatus, userId?: string | null) {
+  return db.$transaction(async (tx) => {
+    const o = await tx.order.findUnique({ where: { id }, include: { items: true } });
+    if (!o) throw new Error('Order not found.');
+    if (o.status === status) return o;
+    if (o.status === 'CANCELLED' || o.status === 'RETURNED')
+      throw new Error(`${o.status === 'CANCELLED' ? 'Cancelled' : 'Returned'} orders cannot be reopened. Create a new order instead.`);
+    if (status === 'RETURNED' && !['SHIPPED', 'DELIVERED'].includes(o.status))
+      throw new Error('Only shipped or delivered orders can be marked as returned.');
+    if (status === 'CANCELLED' && o.status === 'DELIVERED') throw new Error('Delivered orders cannot be cancelled. Mark as returned instead.');
+
+    if ((status === 'CANCELLED' || status === 'RETURNED') && o.stockDeducted) {
+      for (const it of o.items) {
+        if (it.variantId) {
+          await adjustStockTx(tx, {
+            variantId: it.variantId, delta: it.qty, reason: status === 'CANCELLED' ? 'Order cancelled' : 'Order returned',
+            note: o.number, refType: 'ORDER', refId: o.id, userId,
+          });
+        }
+      }
+    }
+    const data: Record<string, unknown> = { status };
+    if (status === 'CANCELLED' || status === 'RETURNED') data.stockDeducted = false;
+    if (status === 'DELIVERED' && o.paymentMethod === 'COD' && o.paymentStatus === 'UNPAID') data.paymentStatus = 'PAID';
+    const updated = await tx.order.update({ where: { id }, data });
+    await log(tx, id, 'STATUS', `Status changed: ${o.status} → ${status}`, userId);
+    return updated;
+  });
+}
+
+export async function setPaymentVerified(id: string, ok: boolean, userId?: string | null) {
+  return db.$transaction(async (tx) => {
+    const o = await tx.order.findUnique({ where: { id } });
+    if (!o) throw new Error('Order not found.');
+    const updated = await tx.order.update({
+      where: { id },
+      data: { paymentStatus: ok ? 'PAID' : 'FAILED', status: ok && o.status === 'PENDING' ? 'CONFIRMED' : o.status },
+    });
+    await log(tx, id, 'PAYMENT', ok ? `Payment verified (TrxID ${o.trxId || 'n/a'})` : 'Payment marked as failed / not received', userId);
+    return updated;
+  });
+}
+
+/** Permanently removes an order (mistaken / test orders). Stock that was deducted for it is returned first. Items and timeline are deleted with it. */
+export async function deleteOrderPermanently(id: string, userId?: string | null) {
+  return db.$transaction(async (tx) => {
+    const o = await tx.order.findUnique({ where: { id }, include: { items: true } });
+    if (!o) throw new Error('Order not found.');
+    if (o.stockDeducted) {
+      for (const it of o.items) {
+        if (it.variantId) {
+          await adjustStockTx(tx, { variantId: it.variantId, delta: it.qty, reason: 'Order deleted', note: o.number, refType: 'ORDER', refId: o.id, userId });
+        }
+      }
+    }
+    await tx.order.delete({ where: { id } });
+    return { number: o.number };
+  });
+}
+
+export const PAYMENT_STATUSES = ['UNPAID', 'PENDING_VERIFICATION', 'PAID', 'FAILED', 'REFUNDED'] as const;
+export type PaymentStatusValue = (typeof PAYMENT_STATUSES)[number];
+
+/** Set the payment status from ANY state (e.g. FAILED -> PAID after a mistaken "Not received"). Every change is logged with before/after. */
+export async function setPaymentStatus(id: string, next: PaymentStatusValue, userId?: string | null) {
+  return db.$transaction(async (tx) => {
+    const o = await tx.order.findUnique({ where: { id } });
+    if (!o) throw new Error('Order not found.');
+    if (o.paymentStatus === next) return o;
+    const updated = await tx.order.update({
+      where: { id },
+      data: { paymentStatus: next, status: next === 'PAID' && o.status === 'PENDING' ? 'CONFIRMED' : o.status },
+    });
+    await log(tx, id, 'PAYMENT', `Payment status changed: ${o.paymentStatus} → ${next}${o.trxId ? ` (TrxID ${o.trxId})` : ''}`, userId);
+    return updated;
+  });
+}
+
+export async function addOrderNote(id: string, message: string, userId?: string | null) {
+  await db.orderEvent.create({ data: { orderId: id, type: 'NOTE', message, userId: userId ?? null } });
+}
