@@ -7,7 +7,12 @@ import { getSetting } from '@/lib/settings';
 // Inter for tabular figures (prices/numbers).
 const sans = Plus_Jakarta_Sans({ subsets: ['latin'], weight: ['400', '500', '600', '700', '800'], variable: '--font-sans', display: 'swap' });
 const num = Inter({ subsets: ['latin'], variable: '--font-num', display: 'swap' });
-const bn = Noto_Sans_Bengali({ subsets: ['bengali', 'latin'], weight: ['400', '500', '600', '700'], variable: '--font-bn', display: 'swap' });
+const bn = Noto_Sans_Bengali({
+  subsets: ['bengali'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-bn',
+  display: 'swap',
+});
 
 export const dynamic = 'force-dynamic';
 
