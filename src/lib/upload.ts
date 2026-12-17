@@ -25,12 +25,23 @@ export async function saveUpload(file: File, folder: string) {
     const objectPath = `${safeFolder}/${name}`;
     const res = await fetch(`${sbUrl.replace(/\/$/, '')}/storage/v1/object/${bucket}/${objectPath}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${sbKey}`, apikey: sbKey, 'Content-Type': file.type, 'x-upsert': 'false' },
+      headers: {
+        Authorization: `Bearer ${sbKey}`,
+        apikey: sbKey,
+        'Content-Type': file.type,
+        'x-upsert': 'false',
+      },
       body: buf,
     });
-    if (!res.ok) throw new Error(`Supabase Storage upload failed (${res.status}). Check the bucket name and that it is public.`);
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(
+        `Supabase Storage upload failed (${res.status}): ${detail || 'Check bucket settings, mime type, and file size.'}`
+      );
+    }
     return `${sbUrl.replace(/\/$/, '')}/storage/v1/object/public/${bucket}/${objectPath}`;
   }
+
 
   const dir = path.join(UPLOAD_ROOT, safeFolder);
   await fs.mkdir(dir, { recursive: true });
