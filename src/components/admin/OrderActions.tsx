@@ -1,7 +1,7 @@
 'use client';
 import { useMemo, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
-import { Check, Loader2, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Loader2, Minus, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { Modal } from '@/components/ui/Modal';
 import {
   addNote,
@@ -10,6 +10,7 @@ import {
   changePaymentStatus,
   clearCourierBooking,
   deleteOrder,
+  getOrderCatalogForEdit,
   syncCourier,
   updateOrderDetails,
   updateOrderItems,
@@ -83,7 +84,10 @@ export function OrderActions(p: P) {
   const [draftItems, setDraftItems] = useState<EditableOrderItem[]>(p.items ?? []);
   const [draftShipping, setDraftShipping] = useState<number>(p.shippingFee ?? 0);
   const [draftDiscount, setDraftDiscount] = useState<number>(p.discount ?? 0);
+  const [catalog, setCatalog] = useState<CatalogVariantOption[]>(p.catalogVariants ?? []);
   const [selectedVariantId, setSelectedVariantId] = useState<string>(p.catalogVariants?.[0]?.variantId ?? '');
+  const [customName, setCustomName] = useState('');
+  const [customPrice, setCustomPrice] = useState<number>(0);
 
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
@@ -105,6 +109,7 @@ export function OrderActions(p: P) {
   const next = FLOW[FLOW.indexOf(p.status) + 1];
 
   const openItemsModal = () => {
+    setErr('');
     setDraftItems(
       (p.items ?? []).map((it) => ({
         productId: it.productId ?? null,
@@ -121,10 +126,54 @@ export function OrderActions(p: P) {
     setDraftShipping(Number(p.shippingFee ?? 0));
     setDraftDiscount(Number(p.discount ?? 0));
     setEditItemsOpen(true);
+
+    if (!catalog.length) {
+      start(async () => {
+        try {
+          const res = await getOrderCatalogForEdit();
+          if (!res || !res.ok) return;
+
+          const payload = res as unknown as {
+            items?: CatalogVariantOption[];
+            data?: CatalogVariantOption[];
+            variants?: CatalogVariantOption[];
+            rows?: CatalogVariantOption[];
+          };
+          const list = Array.isArray(payload.items)
+            ? payload.items
+            : Array.isArray(payload.data)
+              ? payload.data
+              : Array.isArray(payload.variants)
+                ? payload.variants
+                : Array.isArray(payload.rows)
+                  ? payload.rows
+                  : [];
+
+          setCatalog(list);
+          if (list[0]) setSelectedVariantId((prev) => prev || list[0].variantId);
+        } catch {
+          // ক্যাটালগ লোড না হলেও কাস্টম আইটেম যোগ করা যাবে
+        }
+      });
+    }
+  };
+
+  const changeQty = (idx: number, nextQty: number) => {
+    const qty = Math.max(1, Math.floor(Number(nextQty) || 1));
+    setDraftItems((prev) => prev.map((x, i) => (i === idx ? { ...x, qty } : x)));
+  };
+
+  const changeUnitPrice = (idx: number, nextPrice: number) => {
+    const unitPrice = Math.max(0, Math.round(Number(nextPrice) || 0));
+    setDraftItems((prev) => prev.map((x, i) => (i === idx ? { ...x, unitPrice } : x)));
+  };
+
+  const removeItem = (idx: number) => {
+    setDraftItems((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const addCatalogItem = () => {
-    const opt = p.catalogVariants?.find((v) => v.variantId === selectedVariantId);
+    const opt = catalog.find((v) => v.variantId === selectedVariantId);
     if (!opt) return;
     setDraftItems((prev) => {
       const idx = prev.findIndex((x) => x.variantId && x.variantId === opt.variantId);
@@ -147,11 +196,33 @@ export function OrderActions(p: P) {
     });
   };
 
+  const addCustomItem = () => {
+    const name = customName.trim();
+    if (!name) return;
+    setDraftItems((prev) => [
+      ...prev,
+      {
+        productId: null,
+        variantId: null,
+        name,
+        variantName: '',
+        sku: '',
+        qty: 1,
+        unitPrice: Math.max(0, Math.round(Number(customPrice) || 0)),
+        unitCost: 0,
+      },
+    ]);
+    setCustomName('');
+    setCustomPrice(0);
+  };
+
   const calc = useMemo(() => {
     const subtotal = draftItems.reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.unitPrice) || 0), 0);
-    const total = Math.max(0, subtotal - (Number(draftDiscount) || 0) + (Number(draftShipping) || 0));
-    return { subtotal, total };
-  }, [draftItems, draftDiscount, draftShipping]);
+    const shipping = Math.max(0, Number(draftShipping) || 0);
+    const discount = Math.max(0, Number(draftDiscount) || 0);
+    const total = Math.max(0, subtotal - discount + shipping);
+    return { subtotal, shipping, discount, total };
+  }, [draftItems, draftShipping, draftDiscount]);
 
   return (
     <div className="space-y-5">
@@ -407,8 +478,8 @@ export function OrderActions(p: P) {
                   () =>
                     updateOrderItems(p.id, {
                       items: draftItems,
-                      shippingFee: draftShipping,
-                      discount: draftDiscount,
+                      shippingFee: calc.shipping,
+                      discount: calc.discount,
                     }),
                   () => setEditItemsOpen(false)
                 )
@@ -420,10 +491,10 @@ export function OrderActions(p: P) {
         }
       >
         <div className="space-y-4">
-          {p.catalogVariants && p.catalogVariants.length > 0 && (
+          {catalog.length > 0 && (
             <div className="flex gap-2">
               <select value={selectedVariantId} onChange={(e) => setSelectedVariantId(e.target.value)} className="input text-[13px]">
-                {p.catalogVariants.map((v) => (
+                {catalog.map((v) => (
                   <option key={v.variantId} value={v.variantId}>
                     {v.label} — ৳{v.price} {typeof v.stock === 'number' ? `(stock: ${v.stock})` : ''}
                   </option>
@@ -435,56 +506,110 @@ export function OrderActions(p: P) {
             </div>
           )}
 
+          <div className="grid grid-cols-12 gap-2">
+            <input
+              className="input col-span-7 text-[13px]"
+              placeholder="Custom item name (if not in list)"
+              value={customName}
+              onChange={(e) => setCustomName(e.target.value)}
+            />
+            <input
+              type="number"
+              min={0}
+              className="input col-span-3 tnum text-[13px]"
+              placeholder="Price"
+              value={customPrice || ''}
+              onChange={(e) => setCustomPrice(Number(e.target.value) || 0)}
+            />
+            <button type="button" onClick={addCustomItem} className="btn btn-outline btn-sm col-span-2">
+              Add
+            </button>
+          </div>
+
           <div className="space-y-2">
-            {draftItems.map((it, idx) => (
-              <div key={`${it.variantId || it.name}-${idx}`} className="grid grid-cols-12 items-center gap-2 rounded-xl border border-ink-200 p-2 text-[13px]">
-                <div className="col-span-5 font-medium">{it.name}</div>
-                <div className="col-span-2">
-                  <input
-                    type="number"
-                    min={1}
-                    className="input py-1 text-center tnum"
-                    value={it.qty}
-                    onChange={(e) => {
-                      const qty = Math.max(1, Number(e.target.value) || 1);
-                      setDraftItems((prev) => prev.map((x, i) => (i === idx ? { ...x, qty } : x)));
-                    }}
-                  />
+            {draftItems.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-ink-200 p-4 text-center text-sm text-ink-500">
+                No items in order. Add from catalog or custom item above.
+              </p>
+            ) : (
+              draftItems.map((it, idx) => (
+                <div key={`${it.variantId || it.name}-${idx}`} className="grid grid-cols-12 items-center gap-2 rounded-xl border border-ink-200 p-2 text-[13px]">
+                  <div className="col-span-5">
+                    <div className="font-medium leading-tight">{it.name}</div>
+                    <div className="text-[11px] text-ink-500 tnum">
+                      Row: ৳{(Number(it.qty) || 0) * (Number(it.unitPrice) || 0)}
+                    </div>
+                  </div>
+                  <div className="col-span-3 flex items-center justify-center gap-1">
+                    <button
+                      type="button"
+                      aria-label="Decrease quantity"
+                      disabled={it.qty <= 1}
+                      onClick={() => changeQty(idx, it.qty - 1)}
+                      className="btn btn-ghost btn-sm px-1.5"
+                    >
+                      <Minus size={13} />
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      className="input w-12 py-1 text-center tnum"
+                      value={it.qty}
+                      onChange={(e) => changeQty(idx, Number(e.target.value))}
+                    />
+                    <button
+                      type="button"
+                      aria-label="Increase quantity"
+                      onClick={() => changeQty(idx, it.qty + 1)}
+                      className="btn btn-ghost btn-sm px-1.5"
+                    >
+                      <Plus size={13} />
+                    </button>
+                  </div>
+                  <div className="col-span-3">
+                    <input
+                      type="number"
+                      min={0}
+                      className="input py-1 text-right tnum"
+                      value={it.unitPrice}
+                      onChange={(e) => changeUnitPrice(idx, Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="col-span-1 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => removeItem(idx)}
+                      className="btn btn-ghost btn-sm px-1.5 text-red-600"
+                      aria-label="Remove item"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
-                <div className="col-span-3">
-                  <input
-                    type="number"
-                    min={0}
-                    className="input py-1 text-right tnum"
-                    value={it.unitPrice}
-                    onChange={(e) => {
-                      const unitPrice = Math.max(0, Number(e.target.value) || 0);
-                      setDraftItems((prev) => prev.map((x, i) => (i === idx ? { ...x, unitPrice } : x)));
-                    }}
-                  />
-                </div>
-                <div className="col-span-2 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setDraftItems((prev) => prev.filter((_, i) => i !== idx))}
-                    className="btn btn-ghost btn-sm text-red-600"
-                    aria-label="Remove item"
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3 border-t border-ink-200 pt-3 text-[13px]">
             <div>
               <label className="label">Shipping fee</label>
-              <input type="number" min={0} className="input tnum" value={draftShipping} onChange={(e) => setDraftShipping(Math.max(0, Number(e.target.value) || 0))} />
+              <input
+                type="number"
+                min={0}
+                className="input tnum"
+                value={draftShipping}
+                onChange={(e) => setDraftShipping(Math.max(0, Number(e.target.value) || 0))}
+              />
             </div>
             <div>
               <label className="label">Discount</label>
-              <input type="number" min={0} className="input tnum" value={draftDiscount} onChange={(e) => setDraftDiscount(Math.max(0, Number(e.target.value) || 0))} />
+              <input
+                type="number"
+                min={0}
+                className="input tnum"
+                value={draftDiscount}
+                onChange={(e) => setDraftDiscount(Math.max(0, Number(e.target.value) || 0))}
+              />
             </div>
           </div>
 
@@ -492,6 +617,12 @@ export function OrderActions(p: P) {
             <div className="flex justify-between">
               <span>Subtotal</span>
               <span className="font-semibold tnum">৳{calc.subtotal}</span>
+            </div>
+            <div className="mt-1 flex justify-between text-ink-600">
+              <span>Shipping / Discount</span>
+              <span className="tnum">
+                +৳{calc.shipping} / -৳{calc.discount}
+              </span>
             </div>
             <div className="mt-1 flex justify-between text-base font-bold">
               <span>New Total</span>
