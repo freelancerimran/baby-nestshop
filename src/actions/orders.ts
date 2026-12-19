@@ -92,6 +92,34 @@ export async function createManualOrder(input: unknown) {
   });
 }
 
+export async function getOrderCatalogForEdit() {
+  return guard('orders.edit', async () => {
+    const variants = await db.variant.findMany({
+      take: 300,
+      orderBy: { id: 'desc' },
+      select: {
+        id: true,
+        productId: true,
+        name: true,
+        sku: true,
+        price: true,
+        stock: true,
+        product: { select: { name: true } },
+      },
+    });
+    return variants.map((v) => ({
+      variantId: v.id,
+      productId: v.productId,
+      label: v.name ? `${v.product.name} (${v.name})` : v.product.name,
+      sku: v.sku ?? '',
+      price: Number(v.price ?? 0),
+      cost: 0,
+      stock: Number(v.stock ?? 0),
+    }));
+  });
+}
+
+
 export async function updateOrderStatus(id: string, status: string) {
   const bad = status === 'CANCELLED' || status === 'RETURNED';
   return guard(bad ? 'orders.cancel' : 'orders.edit', async (u) => {
@@ -107,10 +135,44 @@ export async function updateOrderStatus(id: string, status: string) {
 export async function cancelOrderWithReason(id: string, reason = ''): Promise<ActionResult> {
   try {
     await guard('orders.cancel', async (u) => {
-      await changeOrderStatus(id, 'CANCELLED' as never, u.id);
-      if (reason.trim()) {
-        await addOrderNote(id, `Cancelled: ${reason.trim().slice(0, 300)}`, u.id);
-      }
+      const existing = await db.order.findUnique({
+        where: { id },
+        include: { items: true },
+      });
+      if (!existing) throw new Error('Order not found.');
+      if (existing.status === 'CANCELLED') return {};
+
+      const shouldRestoreStock = existing.status !== 'RETURNED';
+
+      await db.$transaction(async (tx) => {
+        await tx.order.update({
+          where: { id },
+          data: { status: 'CANCELLED' },
+        });
+
+        if (shouldRestoreStock) {
+          for (const it of existing.items) {
+            if (it.variantId) {
+              await tx.variant.update({
+                where: { id: it.variantId },
+                data: { stock: { increment: it.qty } },
+              });
+            }
+          }
+        }
+
+        await tx.orderEvent.create({
+          data: {
+            orderId: id,
+            type: 'CANCELLED',
+            message: reason.trim()
+              ? `Cancelled: ${reason.trim().slice(0, 300)}${shouldRestoreStock ? ' · Stock restored' : ''}`
+              : `Order cancelled${shouldRestoreStock ? ' · Stock restored' : ''}`,
+            userId: u.id,
+          },
+        });
+      });
+
       revalidatePath('/admin/orders');
       revalidatePath('/admin/print');
       return {};
@@ -134,8 +196,10 @@ export async function deleteOrder(id: string): Promise<ActionResult<{ deletedNum
         throw new Error('A courier parcel is linked to this order. Unlink the courier booking before deleting.');
       }
 
+      const shouldRestoreStock = order.status !== 'CANCELLED' && order.status !== 'RETURNED';
+
       await db.$transaction(async (tx) => {
-        if (order.status !== 'CANCELLED' && order.status !== 'RETURNED') {
+        if (shouldRestoreStock) {
           for (const it of order.items) {
             if (it.variantId) {
               await tx.variant.update({
