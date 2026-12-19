@@ -1,7 +1,7 @@
 'use client';
-import { useMemo, useState, useTransition } from 'react';
+import { useEffect, useMemo, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
-import { Check, Loader2, Minus, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Loader2, Minus, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { Modal } from '@/components/ui/Modal';
 import {
   addNote,
@@ -85,14 +85,24 @@ export function OrderActions(p: P) {
   const [draftShipping, setDraftShipping] = useState<number>(p.shippingFee ?? 0);
   const [draftDiscount, setDraftDiscount] = useState<number>(p.discount ?? 0);
   const [catalog, setCatalog] = useState<CatalogVariantOption[]>(p.catalogVariants ?? []);
+  const [catalogQuery, setCatalogQuery] = useState('');
   const [selectedVariantId, setSelectedVariantId] = useState<string>(p.catalogVariants?.[0]?.variantId ?? '');
-  const [customName, setCustomName] = useState('');
-  const [customPrice, setCustomPrice] = useState<number>(0);
 
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
 
   const closed = ['CANCELLED', 'RETURNED'].includes(p.status);
+
+  useEffect(() => {
+    setD(p.customer);
+  }, [p.customer]);
+
+  useEffect(() => {
+    if (p.catalogVariants?.length) {
+      setCatalog(p.catalogVariants);
+      setSelectedVariantId((prev) => prev || p.catalogVariants![0].variantId);
+    }
+  }, [p.catalogVariants]);
 
   const run = (fn: () => Promise<{ ok: boolean; error?: string }>, after?: () => void) => {
     setErr('');
@@ -108,8 +118,17 @@ export function OrderActions(p: P) {
 
   const next = FLOW[FLOW.indexOf(p.status) + 1];
 
+  const filteredCatalog = useMemo(() => {
+    const q = catalogQuery.trim().toLowerCase();
+    if (!q) return catalog;
+    return catalog.filter(
+      (v) => v.label.toLowerCase().includes(q) || (v.sku ?? '').toLowerCase().includes(q)
+    );
+  }, [catalog, catalogQuery]);
+
   const openItemsModal = () => {
     setErr('');
+    setCatalogQuery('');
     setDraftItems(
       (p.items ?? []).map((it) => ({
         productId: it.productId ?? null,
@@ -131,28 +150,18 @@ export function OrderActions(p: P) {
       start(async () => {
         try {
           const res = await getOrderCatalogForEdit();
-          if (!res || !res.ok) return;
-
-          const payload = res as unknown as {
-            items?: CatalogVariantOption[];
-            data?: CatalogVariantOption[];
-            variants?: CatalogVariantOption[];
-            rows?: CatalogVariantOption[];
-          };
-          const list = Array.isArray(payload.items)
-            ? payload.items
-            : Array.isArray(payload.data)
-              ? payload.data
-              : Array.isArray(payload.variants)
-                ? payload.variants
-                : Array.isArray(payload.rows)
-                  ? payload.rows
-                  : [];
-
+          const list = Array.isArray(res)
+            ? res
+            : res && typeof res === 'object' && 'ok' in res && res.ok
+              ? ((res as { items?: CatalogVariantOption[]; data?: CatalogVariantOption[]; variants?: CatalogVariantOption[] }).items ??
+                (res as { data?: CatalogVariantOption[] }).data ??
+                (res as { variants?: CatalogVariantOption[] }).variants ??
+                [])
+              : [];
           setCatalog(list);
           if (list[0]) setSelectedVariantId((prev) => prev || list[0].variantId);
         } catch {
-          // ক্যাটালগ লোড না হলেও কাস্টম আইটেম যোগ করা যাবে
+          // ignore catalog fetch errors
         }
       });
     }
@@ -194,26 +203,6 @@ export function OrderActions(p: P) {
         },
       ];
     });
-  };
-
-  const addCustomItem = () => {
-    const name = customName.trim();
-    if (!name) return;
-    setDraftItems((prev) => [
-      ...prev,
-      {
-        productId: null,
-        variantId: null,
-        name,
-        variantName: '',
-        sku: '',
-        qty: 1,
-        unitPrice: Math.max(0, Math.round(Number(customPrice) || 0)),
-        unitCost: 0,
-      },
-    ]);
-    setCustomName('');
-    setCustomPrice(0);
   };
 
   const calc = useMemo(() => {
@@ -394,7 +383,6 @@ export function OrderActions(p: P) {
         </div>
       )}
 
-      {/* Edit delivery details */}
       <Modal
         open={edit}
         onClose={() => setEdit(false)}
@@ -460,7 +448,6 @@ export function OrderActions(p: P) {
         </div>
       </Modal>
 
-      {/* Edit items & recalculate totals */}
       <Modal
         open={editItemsOpen}
         onClose={() => setEditItemsOpen(false)}
@@ -492,50 +479,58 @@ export function OrderActions(p: P) {
       >
         <div className="space-y-4">
           {catalog.length > 0 && (
-            <div className="flex gap-2">
-              <select value={selectedVariantId} onChange={(e) => setSelectedVariantId(e.target.value)} className="input text-[13px]">
-                {catalog.map((v) => (
-                  <option key={v.variantId} value={v.variantId}>
-                    {v.label} — ৳{v.price} {typeof v.stock === 'number' ? `(stock: ${v.stock})` : ''}
-                  </option>
-                ))}
-              </select>
-              <button type="button" onClick={addCatalogItem} className="btn btn-dark btn-sm shrink-0">
-                <Plus size={14} /> Add
-              </button>
+            <div className="space-y-2 rounded-xl border border-ink-200 p-3">
+              <div className="relative">
+                <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-400" />
+                <input
+                  value={catalogQuery}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCatalogQuery(val);
+                    const first = catalog.find(
+                      (v) => v.label.toLowerCase().includes(val.trim().toLowerCase()) || (v.sku ?? '').toLowerCase().includes(val.trim().toLowerCase())
+                    );
+                    if (first) setSelectedVariantId(first.variantId);
+                  }}
+                  placeholder="Search store products / SKU..."
+                  className="input pl-8 text-[13px]"
+                />
+              </div>
+              <div className="flex gap-2">
+                <select
+                  value={selectedVariantId}
+                  onChange={(e) => setSelectedVariantId(e.target.value)}
+                  className="input text-[13px]"
+                  disabled={filteredCatalog.length === 0}
+                >
+                  {filteredCatalog.length === 0 ? (
+                    <option value="">No store products found</option>
+                  ) : (
+                    filteredCatalog.map((v) => (
+                      <option key={v.variantId} value={v.variantId}>
+                        {v.label} — ৳{v.price} {typeof v.stock === 'number' ? `(stock: ${v.stock})` : ''}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <button type="button" onClick={addCatalogItem} disabled={!selectedVariantId} className="btn btn-dark btn-sm shrink-0">
+                  <Plus size={14} /> Add
+                </button>
+              </div>
             </div>
           )}
-
-          <div className="grid grid-cols-12 gap-2">
-            <input
-              className="input col-span-7 text-[13px]"
-              placeholder="Custom item name (if not in list)"
-              value={customName}
-              onChange={(e) => setCustomName(e.target.value)}
-            />
-            <input
-              type="number"
-              min={0}
-              className="input col-span-3 tnum text-[13px]"
-              placeholder="Price"
-              value={customPrice || ''}
-              onChange={(e) => setCustomPrice(Number(e.target.value) || 0)}
-            />
-            <button type="button" onClick={addCustomItem} className="btn btn-outline btn-sm col-span-2">
-              Add
-            </button>
-          </div>
 
           <div className="space-y-2">
             {draftItems.length === 0 ? (
               <p className="rounded-xl border border-dashed border-ink-200 p-4 text-center text-sm text-ink-500">
-                No items in order. Add from catalog or custom item above.
+                No items in order. Select a product from your store catalog above.
               </p>
             ) : (
               draftItems.map((it, idx) => (
                 <div key={`${it.variantId || it.name}-${idx}`} className="grid grid-cols-12 items-center gap-2 rounded-xl border border-ink-200 p-2 text-[13px]">
                   <div className="col-span-5">
                     <div className="font-medium leading-tight">{it.name}</div>
+                    {it.variantName && <div className="text-[11px] text-ink-500">{it.variantName}</div>}
                     <div className="text-[11px] text-ink-500 tnum">
                       Row: ৳{(Number(it.qty) || 0) * (Number(it.unitPrice) || 0)}
                     </div>
@@ -632,7 +627,6 @@ export function OrderActions(p: P) {
         </div>
       </Modal>
 
-      {/* Cancel with reason */}
       <Modal
         open={cancelOpen}
         onClose={() => setCancelOpen(false)}
