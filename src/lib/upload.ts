@@ -22,12 +22,20 @@ export async function saveUpload(file: File, folder: string) {
   const sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const bucket = process.env.SUPABASE_STORAGE_BUCKET || 'uploads';
   if (sbUrl && sbKey) {
+    const cleanKey = sbKey.trim();
+    console.log('SB_UPLOAD_DEBUG:', {
+      url: sbUrl,
+      prefix: cleanKey.slice(0, 8),
+      len: cleanKey.length,
+      dots: cleanKey.split('.').length - 1,
+    });
+
     const objectPath = `${safeFolder}/${name}`;
     const res = await fetch(`${sbUrl.replace(/\/$/, '')}/storage/v1/object/${bucket}/${objectPath}`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${sbKey}`,
-        apikey: sbKey,
+        Authorization: `Bearer ${cleanKey}`,
+        apikey: cleanKey,
         'Content-Type': file.type,
         'x-upsert': 'false',
       },
@@ -41,7 +49,6 @@ export async function saveUpload(file: File, folder: string) {
     }
     return `${sbUrl.replace(/\/$/, '')}/storage/v1/object/public/${bucket}/${objectPath}`;
   }
-
 
   const dir = path.join(UPLOAD_ROOT, safeFolder);
   await fs.mkdir(dir, { recursive: true });
