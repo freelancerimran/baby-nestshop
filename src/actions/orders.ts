@@ -7,10 +7,12 @@ import {
   addOrderNote,
   changeOrderStatus,
   createOrder,
+  deleteOrderPermanently,
   setPaymentVerified,
   setPaymentStatus,
   PAYMENT_STATUSES,
 } from '@/lib/orders';
+import { adjustStockTx } from '@/lib/stock';
 import { syncShippedOrders } from '@/lib/courier-sync';
 import { bookParcel, trackParcel } from '@/lib/couriers';
 import { isBdPhone, normalizePhone } from '@/lib/utils';
@@ -119,7 +121,6 @@ export async function getOrderCatalogForEdit() {
   });
 }
 
-
 export async function updateOrderStatus(id: string, status: string) {
   const bad = status === 'CANCELLED' || status === 'RETURNED';
   return guard(bad ? 'orders.cancel' : 'orders.edit', async (u) => {
@@ -135,44 +136,10 @@ export async function updateOrderStatus(id: string, status: string) {
 export async function cancelOrderWithReason(id: string, reason = ''): Promise<ActionResult> {
   try {
     await guard('orders.cancel', async (u) => {
-      const existing = await db.order.findUnique({
-        where: { id },
-        include: { items: true },
-      });
-      if (!existing) throw new Error('Order not found.');
-      if (existing.status === 'CANCELLED') return {};
-
-      const shouldRestoreStock = existing.status !== 'RETURNED';
-
-      await db.$transaction(async (tx) => {
-        await tx.order.update({
-          where: { id },
-          data: { status: 'CANCELLED' },
-        });
-
-        if (shouldRestoreStock) {
-          for (const it of existing.items) {
-            if (it.variantId) {
-              await tx.variant.update({
-                where: { id: it.variantId },
-                data: { stock: { increment: it.qty } },
-              });
-            }
-          }
-        }
-
-        await tx.orderEvent.create({
-          data: {
-            orderId: id,
-            type: 'CANCELLED',
-            message: reason.trim()
-              ? `Cancelled: ${reason.trim().slice(0, 300)}${shouldRestoreStock ? ' · Stock restored' : ''}`
-              : `Order cancelled${shouldRestoreStock ? ' · Stock restored' : ''}`,
-            userId: u.id,
-          },
-        });
-      });
-
+      await changeOrderStatus(id, 'CANCELLED', u.id);
+      if (reason.trim()) {
+        await addOrderNote(id, `Cancelled: ${reason.trim().slice(0, 300)}`, u.id);
+      }
       revalidatePath('/admin/orders');
       revalidatePath('/admin/print');
       return {};
@@ -186,33 +153,18 @@ export async function cancelOrderWithReason(id: string, reason = ''): Promise<Ac
 export async function deleteOrder(id: string): Promise<ActionResult<{ deletedNumber: string }>> {
   try {
     let deletedNumber = '';
-    await guard('orders.delete', async () => {
+    await guard('orders.delete', async (u) => {
       const order = await db.order.findUnique({
         where: { id },
-        include: { items: true },
+        select: { id: true, number: true, consignmentId: true },
       });
       if (!order) throw new Error('Order not found.');
       if (order.consignmentId?.trim()) {
         throw new Error('A courier parcel is linked to this order. Unlink the courier booking before deleting.');
       }
 
-      const shouldRestoreStock = order.status !== 'CANCELLED' && order.status !== 'RETURNED';
-
-      await db.$transaction(async (tx) => {
-        if (shouldRestoreStock) {
-          for (const it of order.items) {
-            if (it.variantId) {
-              await tx.variant.update({
-                where: { id: it.variantId },
-                data: { stock: { increment: it.qty } },
-              });
-            }
-          }
-        }
-        await tx.order.delete({ where: { id } });
-      });
-
-      deletedNumber = order.number;
+      const res = await deleteOrderPermanently(id, u.id);
+      deletedNumber = res.number;
       revalidatePath('/admin/orders');
       revalidatePath('/admin/print');
       return {};
@@ -266,21 +218,40 @@ export async function updateOrderItems(
           throw new Error('Cannot edit items of a cancelled or returned order.');
         }
 
-        for (const oldItem of existing.items) {
-          if (oldItem.variantId) {
-            await tx.variant.update({
-              where: { id: oldItem.variantId },
-              data: { stock: { increment: oldItem.qty } },
-            });
+        if (existing.stockDeducted) {
+          for (const oldItem of existing.items) {
+            if (oldItem.variantId) {
+              await adjustStockTx(tx, {
+                variantId: oldItem.variantId,
+                delta: oldItem.qty,
+                reason: 'Order edit (restore)',
+                note: existing.number,
+                refType: 'ORDER',
+                refId: id,
+                userId: u.id,
+              });
+            }
           }
-        }
 
-        for (const nextItem of items) {
-          if (nextItem.variantId) {
-            await tx.variant.update({
-              where: { id: nextItem.variantId },
-              data: { stock: { decrement: nextItem.qty } },
-            });
+          for (const nextItem of items) {
+            if (nextItem.variantId) {
+              const current = await tx.variant.findUnique({
+                where: { id: nextItem.variantId },
+                select: { stock: true },
+              });
+              if (!current || current.stock < nextItem.qty) {
+                throw new Error(`Not enough stock for ${nextItem.name}.`);
+              }
+              await adjustStockTx(tx, {
+                variantId: nextItem.variantId,
+                delta: -nextItem.qty,
+                reason: 'Order edit (deduct)',
+                note: existing.number,
+                refType: 'ORDER',
+                refId: id,
+                userId: u.id,
+              });
+            }
           }
         }
 
