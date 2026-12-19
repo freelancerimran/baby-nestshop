@@ -32,6 +32,8 @@ export async function computeShipping(subtotal: number, district?: string) {
   return (district || '').trim().toLowerCase() === 'dhaka' ? s.shippingInsideDhaka : s.shippingOutsideDhaka;
 }
 
+const TX_OPTS = { maxWait: 10000, timeout: 20000 };
+
 export async function createOrder(input: NewOrderInput) {
   if (!input.items.length) throw new Error('Add at least one item.');
   const merged = new Map<string, { qty: number; unitPrice?: number }>();
@@ -41,6 +43,9 @@ export async function createOrder(input: NewOrderInput) {
     const prev = merged.get(it.variantId);
     merged.set(it.variantId, { qty: (prev?.qty ?? 0) + qty, unitPrice: it.unitPrice });
   }
+
+  // Pre-fetch store settings outside the transaction to save round-trips inside TX
+  const storeSettings = input.source === 'STOREFRONT' ? await getSetting('store') : null;
 
   return db.$transaction(async (tx) => {
     const variants = await tx.variant.findMany({
@@ -60,9 +65,14 @@ export async function createOrder(input: NewOrderInput) {
 
     let discount = input.allowPriceOverride ? Math.max(0, Math.min(Math.round(input.discount ?? 0), subtotal)) : 0;
     const baseShipping =
-      input.source === 'STOREFRONT'
-        ? await computeShipping(subtotal, input.customer.district)
+      input.source === 'STOREFRONT' && storeSettings
+        ? (storeSettings.freeShippingOver > 0 && subtotal >= storeSettings.freeShippingOver
+            ? 0
+            : (input.customer.district || '').trim().toLowerCase() === 'dhaka'
+              ? storeSettings.shippingInsideDhaka
+              : storeSettings.shippingOutsideDhaka)
         : Math.max(0, Math.round(input.shippingFee ?? 0));
+
     let shippingDiscount = 0;
     let couponCode = '';
     if (input.couponCode && normCode(input.couponCode)) {
@@ -130,19 +140,27 @@ export async function createOrder(input: NewOrderInput) {
       include: { items: true },
     });
 
+    const adjustments = [];
     for (const { v, qty } of lines) {
       const r = await tx.variant.updateMany({ where: { id: v.id, stock: { gte: qty } }, data: { stock: { decrement: qty } } });
       if (r.count !== 1) throw new Error(`Not enough stock for ${v.product.name}${v.name !== 'Default' ? ' – ' + v.name : ''}.`);
-      const fresh = await tx.variant.findUnique({ where: { id: v.id }, select: { stock: true } });
-      await tx.stockAdjustment.create({
-        data: {
-          variantId: v.id, delta: -qty, before: (fresh?.stock ?? 0) + qty, after: fresh?.stock ?? 0,
-          reason: 'Order', note: number, refType: 'ORDER', refId: order.id, userId: input.createdById ?? null,
-        },
+      adjustments.push({
+        variantId: v.id,
+        delta: -qty,
+        before: v.stock,
+        after: v.stock - qty,
+        reason: 'Order',
+        note: number,
+        refType: 'ORDER',
+        refId: order.id,
+        userId: input.createdById ?? null,
       });
     }
+    if (adjustments.length) {
+      await tx.stockAdjustment.createMany({ data: adjustments });
+    }
     return order;
-  });
+  }, TX_OPTS);
 }
 
 async function log(tx: Tx, orderId: string, type: string, message: string, userId?: string | null) {
@@ -176,7 +194,7 @@ export async function changeOrderStatus(id: string, status: OrderStatus, userId?
     const updated = await tx.order.update({ where: { id }, data });
     await log(tx, id, 'STATUS', `Status changed: ${o.status} → ${status}`, userId);
     return updated;
-  });
+  }, TX_OPTS);
 }
 
 export async function setPaymentVerified(id: string, ok: boolean, userId?: string | null) {
@@ -189,7 +207,7 @@ export async function setPaymentVerified(id: string, ok: boolean, userId?: strin
     });
     await log(tx, id, 'PAYMENT', ok ? `Payment verified (TrxID ${o.trxId || 'n/a'})` : 'Payment marked as failed / not received', userId);
     return updated;
-  });
+  }, TX_OPTS);
 }
 
 /** Permanently removes an order (mistaken / test orders). Stock that was deducted for it is returned first. Items and timeline are deleted with it. */
@@ -206,7 +224,7 @@ export async function deleteOrderPermanently(id: string, userId?: string | null)
     }
     await tx.order.delete({ where: { id } });
     return { number: o.number };
-  });
+  }, TX_OPTS);
 }
 
 export const PAYMENT_STATUSES = ['UNPAID', 'PENDING_VERIFICATION', 'PAID', 'FAILED', 'REFUNDED'] as const;
@@ -224,7 +242,7 @@ export async function setPaymentStatus(id: string, next: PaymentStatusValue, use
     });
     await log(tx, id, 'PAYMENT', `Payment status changed: ${o.paymentStatus} → ${next}${o.trxId ? ` (TrxID ${o.trxId})` : ''}`, userId);
     return updated;
-  });
+  }, TX_OPTS);
 }
 
 export async function addOrderNote(id: string, message: string, userId?: string | null) {
