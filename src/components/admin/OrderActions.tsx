@@ -7,9 +7,9 @@ import { addNote, bookCourier, changePaymentStatus, clearCourierBooking, syncCou
 import { DISTRICTS } from '@/lib/bd';
 
 type P = {
-  id: string; status: string; paymentMethod: string; paymentStatus: string; courier: string; consignmentId: string; courierStatus: string;
+  id: string; status: string; paymentMethod: string; paymentStatus: string; courier: string; consignmentId: string; number?: string; courierStatus: string;
   customer: { name: string; phone: string; address: string; area: string; district: string; notes: string };
-  couriers: string[]; perms: { edit: boolean; cancel: boolean; verify: boolean; courier: boolean };
+  couriers: string[]; perms: { edit: boolean; cancel: boolean; verify: boolean; courier: boolean; delete?: boolean };
 };
 const FLOW = ['PENDING', 'CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED'];
 const label = (s: string) => s.charAt(0) + s.slice(1).toLowerCase();
