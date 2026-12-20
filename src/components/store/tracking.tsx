@@ -1,13 +1,15 @@
 'use client';
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { usePathname } from 'next/navigation';
 import Script from 'next/script';
 
 type Cfg = { enabled: boolean; pixelId: string };
-declare global { interface Window { fbq?: (...a: unknown[]) => void; _fbq?: unknown } }
+declare global { interface Window { fbq?: (...a: unknown[]) => void; _fbq?: unknown; __bnNoTrack?: boolean } }
 
 type Matching = Record<string, string>;
-const Ctx = createContext<{ track: (event: string, data?: Record<string, unknown>) => void; purchase: (eventId: string, data: Record<string, unknown>, matching?: Matching) => boolean }>({
+/** eventId: pass a deterministic id (lib/landing/event-ids.ts) so browser + CAPI share it; omitted = random. */
+export type TrackOpts = { eventId?: string };
+const Ctx = createContext<{ track: (event: string, data?: Record<string, unknown>, opts?: TrackOpts) => void; purchase: (eventId: string, data: Record<string, unknown>, matching?: Matching) => boolean }>({
   track: () => undefined, purchase: () => false,
 });
 export const useTrack = () => useContext(Ctx);
@@ -17,6 +19,13 @@ function fireFbq(args: unknown[], tries = 0) {
   if (typeof window === 'undefined') return;
   if (window.fbq) { try { window.fbq(...args); } catch { /* ignore */ } return; }
   if (tries < 20) setTimeout(() => fireFbq(args, tries + 1), 300);
+}
+
+/** Draft / preview pages never send Pixel or CAPI events (flag set by <NoTrack/>, or ?preview= in the URL). */
+export function trackingSuppressed() {
+  if (typeof window === 'undefined') return true;
+  if (window.__bnNoTrack) return true;
+  try { return new URLSearchParams(window.location.search).has('preview'); } catch { return false; }
 }
 
 const uid = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -30,9 +39,9 @@ export function TrackingProvider({ cfg, children }: { cfg: Cfg; children: React.
   const pathname = usePathname();
   const on = cfg.enabled && !!cfg.pixelId;
 
-  const track = useCallback((event: string, data?: Record<string, unknown>) => {
-    if (!on) return;
-    const eventId = uid();
+  const track = useCallback((event: string, data?: Record<string, unknown>, opts?: TrackOpts) => {
+    if (!on || trackingSuppressed()) return;
+    const eventId = (opts?.eventId || uid()).slice(0, 80);
     fireFbq(['track', event, data ?? {}, { eventID: eventId }]);
     try {
       fetch('/api/track', {
@@ -45,7 +54,7 @@ export function TrackingProvider({ cfg, children }: { cfg: Cfg; children: React.
   // Browser Purchase. The server sends the matching CAPI Purchase from the saved order with the same eventId (de-duplicated by Meta).
   // `matching` = customer details used for Advanced Matching (the Pixel hashes them in the browser before sending).
   const purchase = useCallback((eventId: string, data: Record<string, unknown>, matching?: Matching) => {
-    if (!on) return false;
+    if (!on || trackingSuppressed()) return false;
     const pid = cfg.pixelId.replace(/[^0-9]/g, '');
     if (matching && Object.keys(matching).length) fireFbq(['init', pid, matching]);
     fireFbq(['track', 'Purchase', data, { eventID: eventId }]);
@@ -75,6 +84,15 @@ fbq('init','${cfg.pixelId.replace(/[^0-9]/g, '')}');`}</Script>
       {children}
     </Ctx.Provider>
   );
+}
+
+/** Mount on preview/draft pages. Layout effects run before the provider's PageView effect, so even PageView is skipped. */
+export function NoTrack() {
+  useLayoutEffect(() => {
+    window.__bnNoTrack = true;
+    return () => { window.__bnNoTrack = false; };
+  }, []);
+  return null;
 }
 
 /** Fires a one-off event when mounted (ViewContent, InitiateCheckout...). */

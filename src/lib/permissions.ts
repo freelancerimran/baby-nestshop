@@ -17,6 +17,7 @@ export const PERMISSIONS = [
   { key: 'shipments.manage', label: 'Shipments & finance', group: 'Inventory' },
   { key: 'reports.view', label: 'View & export reports', group: 'Insights' },
   { key: 'content.manage', label: 'Edit homepage, hero & pages', group: 'Content' },
+  { key: 'landing.manage', label: 'Build & publish landing pages', group: 'Content' },
   { key: 'settings.manage', label: 'Settings, payments, couriers, tracking', group: 'System' },
   { key: 'users.manage', label: 'Manage team & roles', group: 'System' },
 ] as const;
@@ -28,7 +29,7 @@ export const DEFAULT_PERMISSIONS: Record<Role, Permission[]> = {
   ADMIN: ALL_PERMISSIONS,
   MODERATOR: [
     'orders.view', 'orders.create', 'orders.edit', 'orders.discount', 'orders.verify_payment', 'orders.courier', 'orders.cancel',
-    'products.view', 'products.manage', 'coupons.manage', 'stock.view', 'stock.adjust', 'reports.view', 'content.manage',
+    'products.view', 'products.manage', 'coupons.manage', 'stock.view', 'stock.adjust', 'reports.view', 'content.manage', 'landing.manage',
   ],
   STAFF: ['orders.view', 'orders.create', 'orders.edit', 'orders.courier', 'products.view', 'stock.view'],
 };

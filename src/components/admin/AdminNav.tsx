@@ -1,11 +1,11 @@
 'use client';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { LayoutDashboard, ShoppingCart, Package, Boxes, Truck, BarChart3, Layers, Palette, FileText, Settings, CreditCard, Radar, Users, Tags, Bike, Image as ImageIcon, Ticket, Menu, X } from 'lucide-react';
+import { LayoutDashboard, ShoppingCart, Package, Boxes, Truck, BarChart3, Layers, Palette, FileText, Settings, CreditCard, Radar, Users, Tags, Bike, Image as ImageIcon, Ticket, Megaphone, Menu, X } from 'lucide-react';
 import { useState } from 'react';
 import { cn } from '@/lib/utils';
 
-const ICONS = { dash: LayoutDashboard, orders: ShoppingCart, products: Package, brands: Layers, categories: Tags, stock: Boxes, shipments: Truck, reports: BarChart3, hero: ImageIcon, home: Palette, pages: FileText, store: Settings, payments: CreditCard, couriers: Bike, tracking: Radar, users: Users, coupons: Ticket };
+const ICONS = { dash: LayoutDashboard, orders: ShoppingCart, products: Package, brands: Layers, categories: Tags, stock: Boxes, shipments: Truck, reports: BarChart3, hero: ImageIcon, home: Palette, pages: FileText, store: Settings, payments: CreditCard, couriers: Bike, tracking: Radar, users: Users, coupons: Ticket, landing: Megaphone };
 export type NavItem = { href: string; label: string; icon: keyof typeof ICONS; badge?: number };
 export type NavGroup = { title: string; items: NavItem[] };
 

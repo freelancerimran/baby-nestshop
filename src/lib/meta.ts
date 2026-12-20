@@ -75,7 +75,7 @@ export async function sendCapi(p: {
  * Uses the order's eventId so it de-duplicates with the browser Pixel Purchase on the thank-you page.
  */
 export async function sendPurchaseCapi(orderId: string) {
-  const o = await db.order.findUnique({ where: { id: orderId }, include: { items: true } });
+  const o = await db.order.findUnique({ where: { id: orderId }, include: { items: true, bundleTier: { select: { label: true } } } });
   if (!o || o.source !== 'STOREFRONT' || o.capiSentAt) return;
   const ok = o.paymentMethod === 'COD' || o.paymentMethod === 'BKASH' || o.paymentMethod === 'NAGAD' || o.paymentStatus === 'PAID';
   if (!ok) return;
@@ -87,6 +87,8 @@ export async function sendPurchaseCapi(orderId: string) {
       content_ids: o.items.map((i) => i.productId || i.id),
       contents: o.items.map((i) => ({ id: i.productId || i.id, quantity: i.qty, item_price: i.unitPrice })),
       num_items: o.items.reduce((s, i) => s + i.qty, 0),
+      ...(o.landingPageId ? { landing_page_id: o.landingPageId } : {}),
+      ...(o.bundleTierId ? { tier_id: o.bundleTierId, tier_label: o.bundleTier?.label ?? '' } : {}),
     },
   });
   if ('ok' in r && r.ok) await db.order.update({ where: { id: o.id }, data: { capiSentAt: new Date() } });

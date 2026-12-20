@@ -7,7 +7,7 @@ export const runtime = 'nodejs';
 
 export async function POST(req: Request) {
   const u = await getUser();
-  if (!u || !(can(u, 'products.manage') || can(u, 'content.manage') || can(u, 'settings.manage')))
+  if (!u || !(can(u, 'products.manage') || can(u, 'content.manage') || can(u, 'landing.manage') || can(u, 'settings.manage')))
     return NextResponse.json({ error: 'Not allowed' }, { status: 403 });
   try {
     const form = await req.formData();

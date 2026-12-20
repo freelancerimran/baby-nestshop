@@ -166,6 +166,8 @@ model Product {
   brand    Brand?      @relation(fields: [brandId], references: [id], onDelete: SetNull)
   variants Variant[]
   items    OrderItem[]
+  landingPages   LandingPage[]
+  landingReviews LandingPageReview[]
 
   @@index([status])
   @@index([categoryId])
@@ -192,6 +194,7 @@ model Variant {
   adjustments   StockAdjustment[]
   orderItems    OrderItem[]
   shipmentItems ShipmentItem[]
+  landingPages  LandingPage[]
 
   @@index([productId])
   @@schema("public")
@@ -260,18 +263,26 @@ model Order {
   sourceUrl  String    @default("")
   capiSentAt DateTime?
 
+  // landing-page attribution (storefront bundle orders only; price is re-validated from LandingPageBundleTier)
+  landingPageId String?
+  bundleTierId  String?
+  attribution   Json? // { token, sessionKey, utm_*, fbclid, landingUrl }
+
   createdById String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  createdBy User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
-  items     OrderItem[]
-  events    OrderEvent[]
+  createdBy   User?                  @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  landingPage LandingPage?           @relation(fields: [landingPageId], references: [id], onDelete: SetNull)
+  bundleTier  LandingPageBundleTier? @relation(fields: [bundleTierId], references: [id], onDelete: SetNull)
+  items       OrderItem[]
+  events      OrderEvent[]
 
   @@index([createdAt])
   @@index([status])
   @@index([phone])
   @@index([couponCode])
+  @@index([landingPageId])
   @@schema("public")
 }
 
@@ -422,5 +433,111 @@ model Coupon {
   createdAt        DateTime    @default(now())
   updatedAt        DateTime    @updatedAt
 
+  @@schema("public")
+}
+
+// ───────────── Landing page builder ─────────────
+
+enum LandingReviewSource {
+  MESSENGER
+  WHATSAPP
+  FACEBOOK
+  WEBSITE
+  MANUAL
+
+  @@schema("public")
+}
+
+model LandingPage {
+  id             String   @id @default(cuid())
+  slug           String   @unique
+  title          String
+  productId      String?
+  variantId      String? // variant used for order lines + stock
+  published      Boolean  @default(false)
+  previewToken   String   @default(cuid())
+  accentColor    String   @default("#0F3D5E")
+  ctaLabel       String   @default("Add to Cart")
+  showStockBadge Boolean  @default(false)
+  seoTitle       String   @default("")
+  seoDescription String   @default("")
+  ogImageUrl     String   @default("")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  product  Product?                @relation(fields: [productId], references: [id], onDelete: SetNull)
+  variant  Variant?                @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  sections LandingPageSection[]
+  tiers    LandingPageBundleTier[]
+  reviews  LandingPageReview[]
+  orders   Order[]
+
+  @@index([published])
+  @@index([productId])
+  @@schema("public")
+}
+
+// type: OFFER_BANNER | HERO | FAQ | FEATURES | GALLERY | GUARANTEE | REVIEWS | CUSTOM (config validated by src/lib/landing/sections.ts)
+model LandingPageSection {
+  id            String  @id @default(cuid())
+  landingPageId String
+  type          String
+  order         Int     @default(0)
+  enabled       Boolean @default(true)
+  config        Json    @default("{}")
+
+  landingPage LandingPage @relation(fields: [landingPageId], references: [id], onDelete: Cascade)
+
+  @@index([landingPageId, order])
+  @@schema("public")
+}
+
+// price = total bundle price in BDT (for `qty` units, or for all comboItems together)
+model LandingPageBundleTier {
+  id             String  @id @default(cuid())
+  landingPageId  String
+  label          String
+  badgeText      String  @default("")
+  qty            Int     @default(1)
+  price          Int
+  compareAtPrice Int?
+  perUnitLabel   String  @default("")
+  freeShipping   Boolean @default(false)
+  thumbnailUrl   String  @default("")
+  giftText       String  @default("")
+  // Multi-product combo: [{ productId, variantId?, qty }]. Empty = single product (LandingPage.variantId × qty).
+  comboItems     Json    @default("[]")
+  isDefault      Boolean @default(false)
+  active         Boolean @default(true)
+  sortOrder      Int     @default(0)
+
+  landingPage LandingPage @relation(fields: [landingPageId], references: [id], onDelete: Cascade)
+  orders      Order[]
+
+  @@index([landingPageId, sortOrder])
+  @@schema("public")
+}
+
+model LandingPageReview {
+  id             String              @id @default(cuid())
+  landingPageId  String?
+  productId      String? // reuse across landing pages of the same product
+  reviewerName   String
+  rating         Int                 @default(5)
+  title          String              @default("")
+  comment        String              @default("")
+  source         LandingReviewSource @default(MANUAL)
+  avatarUrl      String              @default("")
+  screenshotUrls String[]            @default([])
+  verifiedLabel  String              @default("")
+  isFeatured     Boolean             @default(false)
+  sortOrder      Int                 @default(0)
+  createdAt      DateTime            @default(now())
+
+  landingPage LandingPage? @relation(fields: [landingPageId], references: [id], onDelete: Cascade)
+  product     Product?     @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([landingPageId, sortOrder])
+  @@index([productId])
   @@schema("public")
 }

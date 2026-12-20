@@ -11,7 +11,7 @@ export const dynamic = 'force-dynamic';
 export const metadata = { title: 'Order confirmation', robots: { index: false } };
 
 export default async function OrderDone({ params, searchParams }: { params: { number: string }; searchParams: { k?: string } }) {
-  const o = await db.order.findUnique({ where: { number: params.number }, include: { items: true } });
+  const o = await db.order.findUnique({ where: { number: params.number }, include: { items: true, bundleTier: { select: { label: true } } } });
   if (!o || !searchParams.k || o.publicToken !== searchParams.k) notFound();
   const store = await getSetting('store');
   const failed = o.status === 'CANCELLED' || o.paymentStatus === 'FAILED';
@@ -37,6 +37,8 @@ export default async function OrderDone({ params, searchParams }: { params: { nu
         <PurchaseOnMount orderNumber={o.number} eventId={o.eventId} matching={matching} data={{
           currency: 'BDT', value: o.total, content_type: 'product', order_id: o.number, content_ids: o.items.map((i) => i.productId || i.id),
           contents: o.items.map((i) => ({ id: i.productId || i.id, quantity: i.qty, item_price: i.unitPrice })), num_items: o.items.reduce((s, i) => s + i.qty, 0),
+          ...(o.landingPageId ? { landing_page_id: o.landingPageId } : {}),
+          ...(o.bundleTierId ? { tier_id: o.bundleTierId, tier_label: o.bundleTier?.label ?? '' } : {}),
         }} />
       )}
       <div className="card p-6 text-center sm:p-10">

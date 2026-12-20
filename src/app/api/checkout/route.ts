@@ -7,6 +7,7 @@ import { getSetting } from '@/lib/settings';
 import { sendPurchaseCapi } from '@/lib/meta';
 import { initSslSession } from '@/lib/sslcommerz';
 import { isBdPhone, normalizePhone } from '@/lib/utils';
+import { landingHandoffSchema } from '@/lib/landing/attribution';
 
 export const runtime = 'nodejs';
 
@@ -23,7 +24,9 @@ const schema = z.object({
   paymentMethod: z.enum(['COD', 'BKASH', 'NAGAD', 'SSLCOMMERZ']),
   trxId: z.string().trim().max(40).optional(),
   senderNumber: z.string().trim().max(20).optional(),
-  items: z.array(z.object({ variantId: z.string().min(1), qty: z.number().int().min(1).max(50) })).min(1, 'Your cart is empty').max(60),
+  // Landing bundle orders may send no items: the server rebuilds them from the DB tier.
+  items: z.array(z.object({ variantId: z.string().min(1), qty: z.number().int().min(1).max(50) })).max(60).default([]),
+  landing: landingHandoffSchema.optional(),
   couponCode: z.string().trim().max(40).optional(),
   url: z.string().max(500).optional(),
 });
@@ -32,6 +35,7 @@ export async function POST(req: Request) {
   const parsed = schema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: parsed.error.issues[0]?.message || 'Invalid order data' }, { status: 400 });
   const b = parsed.data;
+  if (!b.items.length && !b.landing) return NextResponse.json({ error: 'Your cart is empty' }, { status: 400 });
 
   const phone = normalizePhone(b.customer.phone);
   if (!isBdPhone(phone)) return NextResponse.json({ error: 'Enter a valid mobile number (e.g. 01XXXXXXXXX)' }, { status: 400 });
@@ -60,7 +64,7 @@ export async function POST(req: Request) {
   try {
     order = await createOrder({
       source: 'STOREFRONT', channel: 'WEBSITE', paymentMethod: b.paymentMethod, trxId: b.trxId, senderNumber: b.senderNumber,
-      customer: { ...b.customer, phone, email: b.customer.email || '' }, notes: b.notes, items: b.items, couponCode: b.couponCode,
+      customer: { ...b.customer, phone, email: b.customer.email || '' }, notes: b.notes, items: b.items, couponCode: b.couponCode, landing: b.landing,
       tracking: { fbp: ck.get('_fbp')?.value, fbc: ck.get('_fbc')?.value, ip, ua: h.get('user-agent') || '', url: b.url },
     });
   } catch (e) {

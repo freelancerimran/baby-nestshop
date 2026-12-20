@@ -4,6 +4,9 @@ import { adjustStockTx, type Tx } from './stock';
 import { getSetting } from './settings';
 import { normalizePhone } from './utils';
 import { evaluateCoupon, normCode } from './coupons';
+import { bundleOrderLines } from './landing/pricing';
+import { pickVariant, wantedItems, type ComboProduct } from './landing/combo';
+import { compactAttribution, type LandingHandoff } from './landing/attribution';
 import type { CourierProvider, OrderSource, OrderStatus, PaymentMethod, PaymentStatus } from '@prisma/client';
 
 export type NewOrderInput = {
@@ -24,6 +27,8 @@ export type NewOrderInput = {
   createdById?: string | null;
   allowPriceOverride?: boolean;
   tracking?: { fbp?: string; fbc?: string; ip?: string; ua?: string; url?: string };
+  /** Landing-page bundle. Items are rebuilt from the DB tier; client items/prices are ignored. */
+  landing?: LandingHandoff;
 };
 
 export async function computeShipping(subtotal: number, district?: string) {
@@ -35,7 +40,7 @@ export async function computeShipping(subtotal: number, district?: string) {
 const TX_OPTS = { maxWait: 10000, timeout: 20000 };
 
 export async function createOrder(input: NewOrderInput) {
-  if (!input.items.length) throw new Error('Add at least one item.');
+  if (!input.items.length && !input.landing) throw new Error('Add at least one item.');
   const merged = new Map<string, { qty: number; unitPrice?: number }>();
   for (const it of input.items) {
     const qty = Math.floor(it.qty);
@@ -48,25 +53,60 @@ export async function createOrder(input: NewOrderInput) {
   const storeSettings = input.source === 'STOREFRONT' ? await getSetting('store') : null;
 
   return db.$transaction(async (tx) => {
+    // Landing bundle: the tier in the DB is the only source of qty / price / free shipping.
+    // Single tiers = page variant × qty; combo tiers = several products (comboItems) for one price.
+    let bundle: { lpId: string; slug: string; tierId: string; label: string; price: number; freeShipping: boolean } | null = null;
+    if (input.landing) {
+      const tier = await tx.landingPageBundleTier.findFirst({
+        where: { id: input.landing.tierId, landingPageId: input.landing.landingPageId, active: true },
+        include: { landingPage: { select: { id: true, slug: true, published: true, productId: true, variantId: true } } },
+      });
+      if (!tier || !tier.landingPage.published) throw new Error('This offer is no longer available. Please refresh the page.');
+      if (input.couponCode && normCode(input.couponCode)) throw new Error('Coupons cannot be combined with bundle offers.');
+      const wanted = wantedItems(tier, tier.landingPage);
+      if (!wanted.length) throw new Error('This offer is not linked to a product yet.');
+      const products = await tx.product.findMany({
+        where: { id: { in: [...new Set(wanted.map((w) => w.productId))] } },
+        select: { id: true, name: true, images: true, status: true, variants: { orderBy: { sortOrder: 'asc' }, select: { id: true, name: true, price: true, stock: true, images: true, active: true } } },
+      });
+      const byId = new Map<string, ComboProduct>(products.map((p): [string, ComboProduct] => [p.id, p]));
+      merged.clear();
+      for (const w of wanted) {
+        const p = byId.get(w.productId);
+        const v = p ? pickVariant(p, w.variantId) : undefined;
+        if (!p || !v) throw new Error(`${p?.name ?? 'A product in this offer'} is no longer available.`);
+        merged.set(v.id, { qty: (merged.get(v.id)?.qty ?? 0) + w.qty }); // same variant twice → one line, qty added
+      }
+      bundle = { lpId: tier.landingPage.id, slug: tier.landingPage.slug, tierId: tier.id, label: tier.label, price: tier.price, freeShipping: tier.freeShipping };
+    }
+
     const variants = await tx.variant.findMany({
       where: { id: { in: [...merged.keys()] } },
       include: { product: true },
     });
     if (variants.length !== merged.size) throw new Error('One or more products are no longer available.');
 
-    let subtotal = 0;
     const lines = variants.map((v) => {
       const m = merged.get(v.id)!;
       if (!v.active || v.product.status !== 'ACTIVE') throw new Error(`${v.product.name} is not available.`);
       const unit = input.allowPriceOverride && m.unitPrice !== undefined && m.unitPrice >= 0 ? Math.round(m.unitPrice) : v.price;
-      subtotal += unit * m.qty;
       return { v, qty: m.qty, unit };
     });
+    // Bundle: split the DB tier price over all lines (regular unit prices kept; saving → discount).
+    let bundleDiscount = 0;
+    if (bundle) {
+      const alloc = bundleOrderLines(lines.map((l) => ({ price: l.v.price, qty: l.qty })), bundle.price);
+      lines.forEach((l, i) => { l.unit = alloc.units[i]; });
+      bundleDiscount = alloc.discount;
+    }
+    const subtotal = lines.reduce((s, l) => s + l.unit * l.qty, 0);
 
-    let discount = input.allowPriceOverride ? Math.max(0, Math.min(Math.round(input.discount ?? 0), subtotal)) : 0;
-    const baseShipping =
-      input.source === 'STOREFRONT' && storeSettings
-        ? (storeSettings.freeShippingOver > 0 && subtotal >= storeSettings.freeShippingOver
+    let discount = bundle ? bundleDiscount : input.allowPriceOverride ? Math.max(0, Math.min(Math.round(input.discount ?? 0), subtotal)) : 0;
+    const shipBasis = bundle ? subtotal - bundleDiscount : subtotal;
+    const baseShipping = bundle?.freeShipping
+      ? 0
+      : input.source === 'STOREFRONT' && storeSettings
+        ? (storeSettings.freeShippingOver > 0 && shipBasis >= storeSettings.freeShippingOver
             ? 0
             : (input.customer.district || '').trim().toLowerCase() === 'dhaka'
               ? storeSettings.shippingInsideDhaka
@@ -115,6 +155,9 @@ export async function createOrder(input: NewOrderInput) {
         district: (input.customer.district || '').trim(),
         notes: (input.notes || '').trim(),
         subtotal, discount, shippingFee, total, couponCode, shippingDiscount,
+        landingPageId: bundle?.lpId ?? null,
+        bundleTierId: bundle?.tierId ?? null,
+        ...(bundle && compactAttribution(input.landing?.attribution) ? { attribution: compactAttribution(input.landing?.attribution) } : {}),
         courier: input.courier ?? 'NONE',
         createdById: input.createdById ?? null,
         fbp: input.tracking?.fbp ?? '',
@@ -132,13 +175,18 @@ export async function createOrder(input: NewOrderInput) {
         events: {
           create: [{
             type: 'CREATED',
-            message: (input.source === 'ADMIN' ? `Order created manually in admin (${input.channel})` : 'Order placed on the storefront') + (couponCode ? ` · coupon ${couponCode}` : ''),
+            message: (input.source === 'ADMIN' ? `Order created manually in admin (${input.channel})` : 'Order placed on the storefront') + (couponCode ? ` · coupon ${couponCode}` : '') + (bundle ? ` · landing /lp/${bundle.slug} (${bundle.label})` : ''),
             userId: input.createdById ?? null,
           }],
         },
       },
       include: { items: true },
     });
+
+    // Deterministic Purchase event id shared by browser Pixel and CAPI (see lib/landing/event-ids.ts).
+    const eventId = `po_${order.id}`;
+    await tx.order.update({ where: { id: order.id }, data: { eventId } });
+    order.eventId = eventId;
 
     const adjustments = [];
     for (const { v, qty } of lines) {

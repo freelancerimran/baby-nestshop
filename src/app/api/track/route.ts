@@ -10,8 +10,9 @@ export async function POST(req: Request) {
   const b = await req.json().catch(() => null);
   if (!b || !ALLOWED.has(b.event) || typeof b.eventId !== 'string') return NextResponse.json({ ok: false }, { status: 400 });
   let path = '';
-  try { path = new URL(b.url).pathname; } catch { /* ignore */ }
-  if (path.startsWith('/admin') || path.startsWith('/api')) return NextResponse.json({ ok: false }, { status: 400 });
+  let preview = false;
+  try { const u = new URL(b.url); path = u.pathname; preview = u.searchParams.has('preview'); } catch { /* ignore */ }
+  if (path.startsWith('/admin') || path.startsWith('/api') || preview) return NextResponse.json({ ok: false }, { status: 400 });
 
   const ck = cookies();
   const h = headers();

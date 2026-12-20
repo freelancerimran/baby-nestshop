@@ -24,7 +24,10 @@ export default async function PanelLayout({ children }: { children: React.ReactN
       ...(can(u, 'stock.view') ? [{ href: '/admin/stock', label: 'Stock', icon: 'stock' as const }] : []),
       ...(can(u, 'shipments.manage') ? [{ href: '/admin/shipments', label: 'Shipments & finance', icon: 'shipments' as const }] : []),
     ] },
-    ...(can(u, 'content.manage') ? [{ title: 'Storefront', items: [{ href: '/admin/content/hero', label: 'Hero slider', icon: 'hero' as const }, { href: '/admin/content/home', label: 'Homepage & banners', icon: 'home' as const }, { href: '/admin/content/pages', label: 'Policy pages', icon: 'pages' as const }] }] : []),
+    ...(can(u, 'content.manage') || can(u, 'landing.manage') ? [{ title: 'Storefront', items: [
+      ...(can(u, 'content.manage') ? [{ href: '/admin/content/hero', label: 'Hero slider', icon: 'hero' as const }, { href: '/admin/content/home', label: 'Homepage & banners', icon: 'home' as const }, { href: '/admin/content/pages', label: 'Policy pages', icon: 'pages' as const }] : []),
+      ...(can(u, 'landing.manage') || can(u, 'content.manage') ? [{ href: '/admin/landing-pages', label: 'Landing pages', icon: 'landing' as const }] : []),
+    ] }] : []),
     ...(can(u, 'settings.manage') || can(u, 'users.manage') ? [{ title: 'Settings', items: [
       ...(can(u, 'settings.manage') ? [{ href: '/admin/settings/store', label: 'Store & logo', icon: 'store' as const }, { href: '/admin/settings/payments', label: 'Payments', icon: 'payments' as const }, { href: '/admin/settings/couriers', label: 'Couriers', icon: 'couriers' as const }, { href: '/admin/settings/tracking', label: 'Tracking & Google', icon: 'tracking' as const }] : []),
       ...(can(u, 'users.manage') ? [{ href: '/admin/settings/users', label: 'Team & roles', icon: 'users' as const }] : []),
